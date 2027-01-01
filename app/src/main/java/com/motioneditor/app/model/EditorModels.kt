@@ -13,6 +13,44 @@ enum class AspectRatioPreset(val label: String, val ratioWidth: Float, val ratio
     PORTRAIT_4_5("4:5", 4f, 5f)
 }
 
+enum class ExportResolution(val label: String, val shortSide: Int) {
+    SD_480P("480p", 480),
+    HD_720P("720p", 720),
+    FHD_1080P("1080p", 1080),
+    QHD_2K("2K", 1440),
+    UHD_4K("4K", 2160)
+}
+
+enum class ExportFps(val label: String, val value: Int) {
+    FPS_24("24 fps", 24),
+    FPS_30("30 fps", 30),
+    FPS_60("60 fps", 60),
+    FPS_120("120 fps", 120)
+}
+
+enum class ExportQuality(val label: String, val bitrateMbps: Int, val crf: Int) {
+    LOW("Низкое", 4, 28),
+    MEDIUM("Среднее", 10, 23),
+    HIGH("Высокое", 20, 18),
+    ULTRA("Максимум", 40, 14)
+}
+
+data class ExportSettings(
+    val resolution: ExportResolution = ExportResolution.FHD_1080P,
+    val fps: ExportFps = ExportFps.FPS_60,
+    val quality: ExportQuality = ExportQuality.HIGH
+) {
+    fun sizeLabel(aspectRatio: AspectRatioPreset): String {
+        val ratio = aspectRatio.ratioWidth / aspectRatio.ratioHeight
+        val (w, h) = if (ratio >= 1f) {
+            ((resolution.shortSide * ratio).toInt() / 2 * 2) to resolution.shortSide
+        } else {
+            resolution.shortSide to ((resolution.shortSide / ratio).toInt() / 2 * 2)
+        }
+        return "${w}x${h}"
+    }
+}
+
 enum class ClipType {
     VIDEO,
     IMAGE,
@@ -95,6 +133,7 @@ data class EditorProject(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "Новый проект",
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.VERTICAL_9_16,
+    val exportSettings: ExportSettings = ExportSettings(),
     val clips: List<TimelineClip> = defaultDemoClips(),
     val selectedClipId: String? = null,
     val playheadMs: Long = 0L,

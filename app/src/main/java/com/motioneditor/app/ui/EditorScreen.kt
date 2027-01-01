@@ -12,13 +12,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -81,6 +84,9 @@ import com.motioneditor.app.engine.EditorOperations
 import com.motioneditor.app.model.AspectRatioPreset
 import com.motioneditor.app.model.ClipType
 import com.motioneditor.app.model.EditorProject
+import com.motioneditor.app.model.ExportFps
+import com.motioneditor.app.model.ExportQuality
+import com.motioneditor.app.model.ExportResolution
 import com.motioneditor.app.model.SplitMode
 import com.motioneditor.app.model.TimelineClip
 import com.motioneditor.app.ui.theme.AccentCyan
@@ -126,8 +132,43 @@ fun EditorScreen() {
     var currentVideoUri by remember { mutableStateOf<Uri?>(null) }
     var currentAudioUri by remember { mutableStateOf<Uri?>(null) }
 
-    DisposableEffect(Unit) {
+    // Automatically read real, unlimited video/audio duration when media becomes ready
+    DisposableEffect(videoPlayer, audioPlayer) {
+        val videoListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY && videoPlayer.duration > 0L) {
+                    val realDuration = videoPlayer.duration
+                    val uri = currentVideoUri ?: return
+                    project = project.copy(
+                        clips = project.clips.map { clip ->
+                            if (clip.type == ClipType.VIDEO && clip.uri == uri) {
+                                clip.copy(durationMs = realDuration, trimEndMs = realDuration)
+                            } else clip
+                        }
+                    )
+                }
+            }
+        }
+        val audioListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY && audioPlayer.duration > 0L) {
+                    val realDuration = audioPlayer.duration
+                    val uri = currentAudioUri ?: return
+                    project = project.copy(
+                        clips = project.clips.map { clip ->
+                            if (clip.type == ClipType.AUDIO && clip.uri == uri) {
+                                clip.copy(durationMs = realDuration, trimEndMs = realDuration)
+                            } else clip
+                        }
+                    )
+                }
+            }
+        }
+        videoPlayer.addListener(videoListener)
+        audioPlayer.addListener(audioListener)
         onDispose {
+            videoPlayer.removeListener(videoListener)
+            audioPlayer.removeListener(audioListener)
             videoPlayer.release()
             audioPlayer.release()
         }
@@ -178,10 +219,18 @@ fun EditorScreen() {
         }
     }
 
-    // Sync play/pause & volume with ExoPlayers
-    LaunchedEffect(project.isPlaying, activeVideoClip?.volume, activeAudioClip?.volume) {
+    // Sync play/pause, volume & playback speed with ExoPlayers
+    LaunchedEffect(
+        project.isPlaying,
+        activeVideoClip?.volume,
+        activeAudioClip?.volume,
+        activeVideoClip?.speed,
+        activeAudioClip?.speed
+    ) {
         videoPlayer.volume = activeVideoClip?.volume ?: 1f
         audioPlayer.volume = activeAudioClip?.volume ?: 1f
+        videoPlayer.setPlaybackSpeed((activeVideoClip?.speed ?: 1f).coerceIn(0.25f, 4f))
+        audioPlayer.setPlaybackSpeed((activeAudioClip?.speed ?: 1f).coerceIn(0.25f, 4f))
         videoPlayer.playWhenReady = project.isPlaying && activeVideoClip?.uri != null
         audioPlayer.playWhenReady = project.isPlaying && activeAudioClip?.uri != null
     }
@@ -196,11 +245,10 @@ fun EditorScreen() {
                 type = ClipType.VIDEO,
                 uri = uri,
                 startMs = 0L,
-                durationMs = 15000L,
-                trimEndMs = 15000L,
+                durationMs = 10000L,
+                trimEndMs = 10000L,
                 accentColorHex = 0xFF6C5CE7
             )
-            // Replace demo video placeholder on first real import
             val cleaned = project.clips.filterNot { it.type == ClipType.VIDEO && it.uri == null }
             project = project.copy(
                 clips = listOf(newClip) + cleaned,
@@ -221,11 +269,10 @@ fun EditorScreen() {
                 type = ClipType.AUDIO,
                 uri = uri,
                 startMs = 0L,
-                durationMs = 15000L,
-                trimEndMs = 15000L,
+                durationMs = 10000L,
+                trimEndMs = 10000L,
                 accentColorHex = 0xFFFD79A8
             )
-            // Replace demo audio placeholder on first real import
             val cleaned = project.clips.filterNot { it.type == ClipType.AUDIO && it.uri == null }
             project = project.copy(
                 clips = cleaned + newClip,
@@ -269,6 +316,7 @@ fun EditorScreen() {
         // Top Header
         TopEditorBar(
             aspectRatio = project.aspectRatio,
+            exportBadge = "${project.exportSettings.resolution.label} • ${project.exportSettings.fps.value}fps",
             onCycleAspectRatio = {
                 val values = AspectRatioPreset.entries
                 val nextIndex = (values.indexOf(project.aspectRatio) + 1) % values.size
@@ -375,7 +423,7 @@ fun EditorScreen() {
                 .padding(horizontal = 16.dp)
         )
 
-        // Multi-Layer Timeline
+        // Multi-Layer Timeline with Alight Motion-style vertical playhead line & keyframe diamonds
         TimelineView(
             project = project,
             onSelectClip = { clipId ->
@@ -461,23 +509,76 @@ fun EditorScreen() {
     }
 
     if (showExportDialog) {
+        val es = project.exportSettings
         val ffmpegCmd = EditorOperations.buildFfmpegCommandSummary(project)
         AlertDialog(
             onDismissRequest = { showExportDialog = false },
             containerColor = BgElevated,
-            title = { Text("Экспорт MP4 (FFmpeg)", color = TextPrimary) },
+            title = { Text("Настройки экспорта MP4", color = TextPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
-                        "Формат: ${project.aspectRatio.label} • Слоёв: ${project.clips.size}",
-                        color = TextSecondary,
-                        fontSize = 13.sp
-                    )
-                    Text(
-                        "Команда рендера:",
+                        "Размер: ${es.sizeLabel(project.aspectRatio)} (${project.aspectRatio.label}) • Слоёв: ${project.clips.size}",
                         color = AccentCyan,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
+                    )
+
+                    Text("Разрешение", color = TextSecondary, fontSize = 11.sp)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ExportResolution.entries.forEach { res ->
+                            FilterChip(
+                                selected = es.resolution == res,
+                                onClick = {
+                                    project = project.copy(exportSettings = es.copy(resolution = res))
+                                },
+                                label = { Text(res.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    Text("FPS (кадров/сек)", color = TextSecondary, fontSize = 11.sp)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ExportFps.entries.forEach { fps ->
+                            FilterChip(
+                                selected = es.fps == fps,
+                                onClick = {
+                                    project = project.copy(exportSettings = es.copy(fps = fps))
+                                },
+                                label = { Text(fps.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    Text("Качество / битрейт", color = TextSecondary, fontSize = 11.sp)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ExportQuality.entries.forEach { q ->
+                            FilterChip(
+                                selected = es.quality == q,
+                                onClick = {
+                                    project = project.copy(exportSettings = es.copy(quality = q))
+                                },
+                                label = { Text("${q.label} (${q.bitrateMbps}M)", fontSize = 10.sp) }
+                            )
+                        }
+                    }
+
+                    Text(
+                        "Команда рендера (FFmpeg):",
+                        color = TextSecondary,
+                        fontSize = 11.sp
                     )
                     Box(
                         modifier = Modifier
@@ -486,18 +587,13 @@ fun EditorScreen() {
                             .background(BgDeep)
                             .padding(10.dp)
                     ) {
-                        Text(ffmpegCmd, color = TextPrimary, fontSize = 11.sp)
+                        Text(ffmpegCmd, color = TextPrimary, fontSize = 10.sp)
                     }
-                    Text(
-                        "Видео и музыка уже проигрываются в реальном времени через Media3 ExoPlayer.",
-                        color = AccentGreen,
-                        fontSize = 12.sp
-                    )
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showExportDialog = false }) {
-                    Text("Ок", color = AccentCyan)
+                    Text("Готово", color = AccentCyan)
                 }
             }
         )
@@ -507,6 +603,7 @@ fun EditorScreen() {
 @Composable
 private fun TopEditorBar(
     aspectRatio: AspectRatioPreset,
+    exportBadge: String,
     onCycleAspectRatio: () -> Unit,
     onExportClick: () -> Unit
 ) {
@@ -514,7 +611,7 @@ private fun TopEditorBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(BgSurface)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -530,24 +627,24 @@ private fun TopEditorBar(
                 text = "MotionEditor",
                 color = TextPrimary,
                 fontWeight = FontWeight.Bold,
-                fontSize = 16.sp
+                fontSize = 15.sp
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             FilterChip(
                 selected = false,
                 onClick = onCycleAspectRatio,
-                label = { Text(aspectRatio.label, fontSize = 12.sp) }
+                label = { Text(aspectRatio.label, fontSize = 11.sp) }
             )
             Button(
                 onClick = onExportClick,
                 colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(modifier = Modifier.width(4.dp))
-                Text("Экспорт", fontSize = 12.sp)
+                Text(exportBadge, fontSize = 10.sp)
             }
         }
     }
@@ -568,7 +665,6 @@ private fun PreviewCanvas(
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         if (activeVideoClip?.uri != null) {
-            // REAL ExoPlayer Video Surface with live transforms
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -598,7 +694,6 @@ private fun PreviewCanvas(
                     .alpha(activeVideoClip.alpha)
             )
 
-            // Live brightness tint overlay
             val b = activeVideoClip.filter.brightness
             if (b != 0f) {
                 Box(
@@ -623,7 +718,6 @@ private fun PreviewCanvas(
                 )
             }
         } else {
-            // Empty state prompting the user to pick a real video file
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -636,11 +730,10 @@ private fun PreviewCanvas(
                     modifier = Modifier.size(48.dp)
                 )
                 Text("Нажми, чтобы открыть видео", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text("Поддерживаются MP4, MKV, MOV + музыка MP3/M4A", color = TextSecondary, fontSize = 11.sp)
+                Text("Любая длина • MP4, MKV, MOV + музыка MP3/M4A", color = TextSecondary, fontSize = 11.sp)
             }
         }
 
-        // Active text overlays on top of the real video
         activeTextClips.forEach { clip ->
             val isSelected = clip.id == project.selectedClipId
             Box(
@@ -678,74 +771,102 @@ private fun TimelineView(
     onSelectClip: (String) -> Unit
 ) {
     val totalMs = project.totalDurationMs.coerceAtLeast(1000L)
-    Column(
+    val playheadFraction = (project.playheadMs.toFloat() / totalMs).coerceIn(0f, 1f)
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .height(145.dp)
+            .height(155.dp)
             .background(BgDeep)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        project.clips.forEach { clip ->
-            val isSelected = clip.id == project.selectedClipId
-            val startFraction = (clip.startMs.toFloat() / totalMs).coerceIn(0f, 0.9f)
-            val widthFraction = (clip.durationMs.toFloat() / totalMs).coerceIn(0.12f, 1f - startFraction)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(BgSurface)
-            ) {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    if (startFraction > 0.01f) {
-                        Spacer(modifier = Modifier.weight(startFraction))
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(widthFraction)
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(clip.accentColorHex).copy(alpha = if (isSelected) 0.9f else 0.55f))
-                            .border(
-                                width = if (isSelected) 2.dp else 0.dp,
-                                color = if (isSelected) Color.White else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp)
-                            )
-                            .clickable { onSelectClip(clip.id) }
-                            .padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.CenterStart
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        val timelineWidth = maxWidth
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            project.clips.forEach { clip ->
+                val isSelected = clip.id == project.selectedClipId
+                val startFraction = (clip.startMs.toFloat() / totalMs).coerceIn(0f, 0.9f)
+                val widthFraction = (clip.durationMs.toFloat() / totalMs).coerceIn(0.12f, 1f - startFraction)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BgSurface)
+                ) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        if (startFraction > 0.01f) {
+                            Spacer(modifier = Modifier.weight(startFraction))
+                        }
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .weight(widthFraction)
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(clip.accentColorHex).copy(alpha = if (isSelected) 0.9f else 0.55f))
+                                .border(
+                                    width = if (isSelected) 2.dp else 0.dp,
+                                    color = if (isSelected) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .clickable { onSelectClip(clip.id) }
                         ) {
+                            val clipWidth = maxWidth
+                            // Clip label
                             Text(
                                 text = clip.name,
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .padding(horizontal = 8.dp)
                             )
-                            if (clip.keyframes.isNotEmpty()) {
+                            // Alight Motion keyframe diamonds at exact positions
+                            clip.keyframes.forEach { kf ->
+                                val kfFraction = (kf.timeMs.toFloat() / clip.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
                                 Text(
-                                    text = "◆${clip.keyframes.size}",
+                                    text = "◆",
                                     color = AccentCyan,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .offset(x = (clipWidth * kfFraction) - 6.dp)
                                 )
                             }
                         }
-                    }
-                    val rest = (1f - startFraction - widthFraction).coerceAtLeast(0f)
-                    if (rest > 0.01f) {
-                        Spacer(modifier = Modifier.weight(rest))
+                        val rest = (1f - startFraction - widthFraction).coerceAtLeast(0f)
+                        if (rest > 0.01f) {
+                            Spacer(modifier = Modifier.weight(rest))
+                        }
                     }
                 }
             }
         }
+
+        // Vertical playhead line across the whole timeline (Alight Motion style)
+        Box(
+            modifier = Modifier
+                .offset(x = (timelineWidth * playheadFraction) - 1.dp)
+                .width(2.dp)
+                .fillMaxHeight()
+                .background(AccentCyan)
+        )
+        Box(
+            modifier = Modifier
+                .offset(x = (timelineWidth * playheadFraction) - 5.dp, y = (-4).dp)
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(AccentCyan)
+        )
     }
 }
 
@@ -809,6 +930,9 @@ private fun InspectorPanel(
                 if (clip.type == ClipType.VIDEO || clip.type == ClipType.AUDIO) {
                     LabeledSlider("Громкость: ${(clip.volume * 100).toInt()}%", clip.volume, 0f..1f) { v ->
                         onUpdateClip { it.copy(volume = v) }
+                    }
+                    LabeledSlider("Скорость: ${"%.2f".format(clip.speed)}x", clip.speed, 0.25f..4f) { v ->
+                        onUpdateClip { it.copy(speed = v) }
                     }
                 }
             }

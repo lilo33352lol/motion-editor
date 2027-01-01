@@ -130,7 +130,10 @@ object EditorOperations {
      */
     fun buildFfmpegCommandSummary(project: EditorProject): String {
         val chromaClips = project.clips.filter { it.chromaKey.enabled }
-        val ratio = "${project.aspectRatio.ratioWidth.toInt()}:${project.aspectRatio.ratioHeight.toInt()}"
+        val size = project.exportSettings.sizeLabel(project.aspectRatio)
+        val fps = project.exportSettings.fps.value
+        val crf = project.exportSettings.quality.crf
+        val bitrate = project.exportSettings.quality.bitrateMbps
         val chromaInfo = if (chromaClips.isEmpty()) {
             "none"
         } else {
@@ -139,6 +142,6 @@ object EditorOperations {
                     "${"%.2f".format(c.chromaKey.similarity)}:${"%.2f".format(c.chromaKey.smoothness)}"
             }
         }
-        return "ffmpeg -aspect $ratio -clips ${project.clips.size} -chromakey [$chromaInfo] -c:v libx264 output.mp4"
+        return "ffmpeg -s $size -r $fps -b:v ${bitrate}M -crf $crf -clips ${project.clips.size} -chromakey [$chromaInfo] -c:v libx264 output.mp4"
     }
 }
