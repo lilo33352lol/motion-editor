@@ -1,8 +1,11 @@
 package com.motioneditor.app.ui
 
 import android.net.Uri
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,7 +19,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,7 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -50,6 +52,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,10 +65,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import com.motioneditor.app.engine.EditorOperations
 import com.motioneditor.app.model.AspectRatioPreset
 import com.motioneditor.app.model.ClipType
@@ -93,38 +104,156 @@ private enum class InspectorTab(val label: String) {
 
 @Composable
 fun EditorScreen() {
+    val context = LocalContext.current
     var project by remember { mutableStateOf(EditorProject()) }
     var activeTab by remember { mutableStateOf(InspectorTab.NONE) }
     var showExportDialog by remember { mutableStateOf(false) }
 
     val selectedClip = project.clips.find { it.id == project.selectedClipId }
 
-    val mediaPicker = rememberLauncherForActivityResult(
+    // Real ExoPlayer instances for video and audio playback
+    val videoPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+        }
+    }
+    val audioPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+        }
+    }
+
+    var currentVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var currentAudioUri by remember { mutableStateOf<Uri?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            videoPlayer.release()
+            audioPlayer.release()
+        }
+    }
+
+    // Active clips with real media URIs at the current playhead
+    val activeVideoClip = project.clips.firstOrNull {
+        it.type == ClipType.VIDEO && it.uri != null && project.playheadMs in it.startMs..it.endMs
+    } ?: project.clips.firstOrNull { it.type == ClipType.VIDEO && it.uri != null }
+
+    val activeAudioClip = project.clips.firstOrNull {
+        it.type == ClipType.AUDIO && it.uri != null && project.playheadMs in it.startMs..it.endMs
+    } ?: project.clips.firstOrNull { it.type == ClipType.AUDIO && it.uri != null }
+
+    // Load video URI into ExoPlayer whenever it changes
+    LaunchedEffect(activeVideoClip?.uri) {
+        val uri = activeVideoClip?.uri
+        if (uri != currentVideoUri) {
+            currentVideoUri = uri
+            if (uri != null) {
+                videoPlayer.setMediaItem(MediaItem.fromUri(uri))
+                videoPlayer.prepare()
+                val relPos = (project.playheadMs - (activeVideoClip?.startMs ?: 0L)).coerceAtLeast(0L)
+                videoPlayer.seekTo(relPos)
+                videoPlayer.playWhenReady = project.isPlaying
+            } else {
+                videoPlayer.stop()
+                videoPlayer.clearMediaItems()
+            }
+        }
+    }
+
+    // Load audio URI into ExoPlayer whenever it changes
+    LaunchedEffect(activeAudioClip?.uri) {
+        val uri = activeAudioClip?.uri
+        if (uri != currentAudioUri) {
+            currentAudioUri = uri
+            if (uri != null) {
+                audioPlayer.setMediaItem(MediaItem.fromUri(uri))
+                audioPlayer.prepare()
+                val relPos = (project.playheadMs - (activeAudioClip?.startMs ?: 0L)).coerceAtLeast(0L)
+                audioPlayer.seekTo(relPos)
+                audioPlayer.playWhenReady = project.isPlaying
+            } else {
+                audioPlayer.stop()
+                audioPlayer.clearMediaItems()
+            }
+        }
+    }
+
+    // Sync play/pause & volume with ExoPlayers
+    LaunchedEffect(project.isPlaying, activeVideoClip?.volume, activeAudioClip?.volume) {
+        videoPlayer.volume = activeVideoClip?.volume ?: 1f
+        audioPlayer.volume = activeAudioClip?.volume ?: 1f
+        videoPlayer.playWhenReady = project.isPlaying && activeVideoClip?.uri != null
+        audioPlayer.playWhenReady = project.isPlaying && activeAudioClip?.uri != null
+    }
+
+    // Video picker
+    val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
             val newClip = TimelineClip(
-                name = uri.lastPathSegment?.takeLast(18) ?: "Видео клип",
+                name = uri.lastPathSegment?.takeLast(18) ?: "Видео",
                 type = ClipType.VIDEO,
                 uri = uri,
-                startMs = project.playheadMs,
-                durationMs = 5000L,
-                trimEndMs = 5000L,
+                startMs = 0L,
+                durationMs = 15000L,
+                trimEndMs = 15000L,
                 accentColorHex = 0xFF6C5CE7
             )
+            // Replace demo video placeholder on first real import
+            val cleaned = project.clips.filterNot { it.type == ClipType.VIDEO && it.uri == null }
             project = project.copy(
-                clips = project.clips + newClip,
+                clips = listOf(newClip) + cleaned,
+                selectedClipId = newClip.id,
+                playheadMs = 0L,
+                isPlaying = true
+            )
+        }
+    }
+
+    // Audio picker
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val newClip = TimelineClip(
+                name = uri.lastPathSegment?.takeLast(18) ?: "Музыка",
+                type = ClipType.AUDIO,
+                uri = uri,
+                startMs = 0L,
+                durationMs = 15000L,
+                trimEndMs = 15000L,
+                accentColorHex = 0xFFFD79A8
+            )
+            // Replace demo audio placeholder on first real import
+            val cleaned = project.clips.filterNot { it.type == ClipType.AUDIO && it.uri == null }
+            project = project.copy(
+                clips = cleaned + newClip,
                 selectedClipId = newClip.id
             )
         }
     }
 
-    // Simple preview playback ticker
+    // Sync playhead from real player when playing
     LaunchedEffect(project.isPlaying) {
         while (project.isPlaying) {
             delay(50L)
-            val next = project.playheadMs + 50L
-            project = if (next >= project.totalDurationMs) {
+            val playerDuration = maxOf(
+                videoPlayer.duration.takeIf { it > 0 } ?: 0L,
+                audioPlayer.duration.takeIf { it > 0 } ?: 0L
+            )
+            val next = if (activeVideoClip?.uri != null && videoPlayer.duration > 0) {
+                activeVideoClip.startMs + videoPlayer.currentPosition
+            } else if (activeAudioClip?.uri != null && audioPlayer.duration > 0) {
+                activeAudioClip.startMs + audioPlayer.currentPosition
+            } else {
+                project.playheadMs + 50L
+            }
+
+            val maxDuration = maxOf(project.totalDurationMs, playerDuration)
+            project = if (next >= maxDuration) {
+                videoPlayer.seekTo(0L)
+                audioPlayer.seekTo(0L)
                 project.copy(playheadMs = 0L, isPlaying = false)
             } else {
                 project.copy(playheadMs = next)
@@ -148,7 +277,7 @@ fun EditorScreen() {
             onExportClick = { showExportDialog = true }
         )
 
-        // Preview Stage
+        // Preview Stage (real ExoPlayer video + overlays)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -158,41 +287,42 @@ fun EditorScreen() {
         ) {
             PreviewCanvas(
                 project = project,
+                videoPlayer = videoPlayer,
+                activeVideoClip = activeVideoClip,
+                onImportVideoClick = { videoPicker.launch("video/*") },
                 modifier = Modifier
                     .aspectRatio(project.aspectRatio.ratioWidth / project.aspectRatio.ratioHeight)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF12121A))
+                    .background(Color(0xFF0A0A0F))
                     .border(1.dp, Color(0xFF2B2B3D), RoundedCornerShape(14.dp))
             )
         }
 
-        // Playback Controls & Quick Actions
+        // Playback Controls & Quick Import Actions
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(BgSurface)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
                 text = "${formatTime(project.playheadMs)} / ${formatTime(project.totalDurationMs)}",
                 color = TextSecondary,
-                fontSize = 12.sp
+                fontSize = 11.sp
             )
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { project = project.copy(isPlaying = !project.isPlaying) }) {
-                    Icon(
-                        imageVector = if (project.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "Play/Pause",
-                        tint = TextPrimary,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
+            IconButton(onClick = { project = project.copy(isPlaying = !project.isPlaying) }) {
+                Icon(
+                    imageVector = if (project.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = "Play/Pause",
+                    tint = TextPrimary,
+                    modifier = Modifier.size(30.dp)
+                )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 IconButton(
                     onClick = {
                         selectedClip?.let {
@@ -205,22 +335,34 @@ fun EditorScreen() {
                         text = "◆+",
                         color = if (selectedClip != null) AccentCyan else TextSecondary.copy(alpha = 0.4f),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 }
-                IconButton(onClick = { mediaPicker.launch("video/*") }) {
-                    Icon(Icons.Default.VideoLibrary, contentDescription = "Import", tint = AccentPurple)
+                IconButton(onClick = { videoPicker.launch("video/*") }) {
+                    Icon(Icons.Default.VideoLibrary, contentDescription = "Видео", tint = AccentPurple)
+                }
+                IconButton(onClick = { audioPicker.launch("audio/*") }) {
+                    Icon(Icons.Default.AudioFile, contentDescription = "Музыка", tint = AccentPink)
                 }
                 IconButton(onClick = { project = EditorOperations.addTextClip(project) }) {
-                    Icon(Icons.Default.TextFields, contentDescription = "Add Text", tint = AccentCyan)
+                    Icon(Icons.Default.TextFields, contentDescription = "Текст", tint = AccentCyan)
                 }
             }
         }
 
-        // Playhead Scrubber
+        // Playhead Scrubber (actually seeks both video & audio players!)
         Slider(
-            value = project.playheadMs.toFloat(),
-            onValueChange = { project = project.copy(playheadMs = it.toLong(), isPlaying = false) },
+            value = project.playheadMs.toFloat().coerceIn(0f, project.totalDurationMs.toFloat()),
+            onValueChange = { newValue ->
+                val pos = newValue.toLong()
+                project = project.copy(playheadMs = pos, isPlaying = false)
+                activeVideoClip?.let {
+                    videoPlayer.seekTo((pos - it.startMs).coerceAtLeast(0L))
+                }
+                activeAudioClip?.let {
+                    audioPlayer.seekTo((pos - it.startMs).coerceAtLeast(0L))
+                }
+            },
             valueRange = 0f..project.totalDurationMs.toFloat(),
             colors = SliderDefaults.colors(
                 thumbColor = AccentCyan,
@@ -347,15 +489,15 @@ fun EditorScreen() {
                         Text(ffmpegCmd, color = TextPrimary, fontSize = 11.sp)
                     }
                     Text(
-                        "В следующей версии подключим встроенный FFmpeg-рендерер для сохранения готового MP4 прямо в галерею.",
-                        color = TextSecondary,
+                        "Видео и музыка уже проигрываются в реальном времени через Media3 ExoPlayer.",
+                        color = AccentGreen,
                         fontSize = 12.sp
                     )
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showExportDialog = false }) {
-                    Text("Понятно", color = AccentCyan)
+                    Text("Ок", color = AccentCyan)
                 }
             }
         )
@@ -411,50 +553,120 @@ private fun TopEditorBar(
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 private fun PreviewCanvas(
     project: EditorProject,
+    videoPlayer: ExoPlayer,
+    activeVideoClip: TimelineClip?,
+    onImportVideoClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeClips = project.clips.filter { project.playheadMs in it.startMs..it.endMs }
+    val activeTextClips = project.clips.filter {
+        it.type == ClipType.TEXT && project.playheadMs in it.startMs..it.endMs
+    }
+
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        if (activeClips.isEmpty()) {
-            Text("Нет активных слоёв", color = TextSecondary, fontSize = 12.sp)
-        } else {
-            activeClips.forEach { clip ->
-                val isSelected = clip.id == project.selectedClipId
+        if (activeVideoClip?.uri != null) {
+            // REAL ExoPlayer Video Surface with live transforms
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        player = videoPlayer
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                },
+                update = { view ->
+                    if (view.player !== videoPlayer) {
+                        view.player = videoPlayer
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = activeVideoClip.scale * if (activeVideoClip.flipHorizontal) -1f else 1f
+                        scaleY = activeVideoClip.scale * if (activeVideoClip.flipVertical) -1f else 1f
+                        rotationZ = activeVideoClip.rotationDeg
+                        translationX = activeVideoClip.offsetX * 260f
+                        translationY = activeVideoClip.offsetY * 260f
+                    }
+                    .alpha(activeVideoClip.alpha)
+            )
+
+            // Live brightness tint overlay
+            val b = activeVideoClip.filter.brightness
+            if (b != 0f) {
                 Box(
                     modifier = Modifier
-                        .graphicsLayer {
-                            scaleX = clip.scale * if (clip.flipHorizontal) -1f else 1f
-                            scaleY = clip.scale * if (clip.flipVertical) -1f else 1f
-                            rotationZ = clip.rotationDeg
-                            translationX = clip.offsetX * 260f
-                            translationY = clip.offsetY * 260f
-                        }
-                        .alpha(clip.alpha)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(clip.accentColorHex).copy(alpha = if (clip.type == ClipType.TEXT) 0.15f else 0.35f))
-                        .border(
-                            width = if (isSelected) 2.dp else 1.dp,
-                            color = if (isSelected) AccentCyan else Color.White.copy(alpha = 0.2f),
-                            shape = RoundedCornerShape(8.dp)
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = if (clip.type == ClipType.TEXT) (clip.textContent ?: clip.name) else clip.name,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = if (clip.type == ClipType.TEXT) 16.sp else 13.sp
-                        )
-                        if (clip.chromaKey.enabled) {
-                            Text("Хромакей ON", color = AccentGreen, fontSize = 10.sp)
-                        }
+                        .fillMaxSize()
+                        .background(if (b > 0f) Color.White.copy(alpha = (b * 0.4f).coerceIn(0f, 0.5f)) else Color.Black.copy(alpha = (-b * 0.5f).coerceIn(0f, 0.6f)))
+                )
+            }
+
+            if (activeVideoClip.chromaKey.enabled) {
+                Text(
+                    text = "Хромакей ON",
+                    color = AccentGreen,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        } else {
+            // Empty state prompting the user to pick a real video file
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.clickable { onImportVideoClick() }
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VideoLibrary,
+                    contentDescription = "Открыть видео",
+                    tint = AccentPurple,
+                    modifier = Modifier.size(48.dp)
+                )
+                Text("Нажми, чтобы открыть видео", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("Поддерживаются MP4, MKV, MOV + музыка MP3/M4A", color = TextSecondary, fontSize = 11.sp)
+            }
+        }
+
+        // Active text overlays on top of the real video
+        activeTextClips.forEach { clip ->
+            val isSelected = clip.id == project.selectedClipId
+            Box(
+                modifier = Modifier
+                    .graphicsLayer {
+                        scaleX = clip.scale * if (clip.flipHorizontal) -1f else 1f
+                        scaleY = clip.scale * if (clip.flipVertical) -1f else 1f
+                        rotationZ = clip.rotationDeg
+                        translationX = clip.offsetX * 260f
+                        translationY = clip.offsetY * 260f
                     }
-                }
+                    .alpha(clip.alpha)
+                    .clip(RoundedCornerShape(6.dp))
+                    .border(
+                        width = if (isSelected) 2.dp else 0.dp,
+                        color = if (isSelected) AccentCyan else Color.Transparent,
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = clip.textContent ?: clip.name,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                )
             }
         }
     }
@@ -593,6 +805,11 @@ private fun InspectorPanel(
                 }
                 LabeledSlider("Прозрачность: ${(clip.alpha * 100).toInt()}%", clip.alpha, 0.1f..1f) { v ->
                     onUpdateClip { it.copy(alpha = v) }
+                }
+                if (clip.type == ClipType.VIDEO || clip.type == ClipType.AUDIO) {
+                    LabeledSlider("Громкость: ${(clip.volume * 100).toInt()}%", clip.volume, 0f..1f) { v ->
+                        onUpdateClip { it.copy(volume = v) }
+                    }
                 }
             }
 
